@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-png`: Pure-Rattle RFC 2083 PNG Image Encoder & Decoder (RGBA8/RGB8, 5 Scanline Filters & Zlib).
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Strict PNG signature, `IHDR`/`IDAT`/`IEND` chunk parsing & IEEE `CRC-32` verification
+//! - Self-contained RFC 1950 zlib wrapper (`Adler-32` + RFC 1951 stored-block DEFLATE encoder/decoder)
+//! - All 5 RFC 2083 scanline filters (`None`, `Sub`, `Up`, `Average`, `Paeth`)
+//! - `ImageRgba` canvas helpers (`set_pixel`, `fill_rect`, `encode_png`, `decode_png`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PngError {
+    InvalidSignature,
+    TruncatedChunk,
+    BadCrc,
+    UnsupportedFormat,
+    InvalidZlib,
+    InvalidFilter,
+    BadDimensions,
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + (byte as u32)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn zlib_compress_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 64);
+    out.push(0x78);
+    out.push(0x01); // CMF=8/32K, FLEVEL=0, valid FCHECK (0x7801 % 31 == 0)
+    if raw.is_empty() {
+        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(!0u16).to_le_bytes());
+    } else {
+        let mut off = 0;
+        while off < raw.len() {
+            let take = (raw.len() - off).min(65535);
+            let is_last = off + take == raw.len();
+            out.push(if is_last { 0x01 } else { 0x00 });
+            let len16 = take as u16;
+            out.extend_from_slice(&len16.to_le_bytes());
+            out.extend_from_slice(&(!len16).to_le_bytes());
+            out.extend_from_slice(&raw[off..off + take]);
+            off += take;
+        }
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+fn zlib_decompress_stored(data: &[u8]) -> Result<Vec<u8>, PngError> {
+    if data.len() < 6 {
+        return Err(PngError::InvalidZlib);
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0F) != 8 || (((cmf as u16) << 8 | (flg as u16)) % 31) != 0 || (flg & 0x20) != 0 {
+        return Err(PngError::InvalidZlib);
+    }
+    let mut pos = 2usize;
+    let body_end = data.len() - 4;
+    let mut out = Vec::new();
+    loop {
+        if pos >= body_end {
+            return Err(PngError::InvalidZlib);
+        }
+        let hdr = data[pos];
+        pos += 1;
+        let bfinal = (hdr & 1) != 0;
+        let btype = (hdr >> 1) & 3;
+        if btype != 0 {
+            return Err(PngError::UnsupportedFormat);
+        }
+        if pos + 4 > body_end {
+            return Err(PngError::InvalidZlib);
+        }
+        let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        let nlen = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+        if (len as u16) != !nlen {
+            return Err(PngError::InvalidZlib);
+        }
+        pos += 4;
+        if pos + len > body_end {
+            return Err(PngError::InvalidZlib);
+        }
+        out.extend_from_slice(&data[pos..pos + len]);
+        pos += len;
+        if bfinal {
+            break;
+        }
+    }
+    let expected_adler = u32::from_be_bytes([
+        data[body_end],
+        data[body_end + 1],
+        data[body_end + 2],
+        data[body_end + 3],
+    ]);
+    if adler32(&out) != expected_adler {
+        return Err(PngError::InvalidZlib);
+    }
+    Ok(out)
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32;
+    let bi = b as i32;
+    let ci = c as i32;
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn push_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(ctype);
+    out.extend_from_slice(payload);
+    let crc = crc32_ieee(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// 8-bit RGBA image buffer (`width * height * 4` bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl ImageRgba {
+    pub fn new(width: u32, height: u32, fill: [u8; 4]) -> Option<ImageRgba> {
+        let total = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let mut pixels = Vec::with_capacity(total);
+        for _ in 0..(width as usize * height as usize) {
+            pixels.extend_from_slice(&fill);
+        }
+        Some(ImageRgba { width, height, pixels })
+    }
+
+    pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
+        if x < self.width && y < self.height {
+            let off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+            self.pixels[off..off + 4].copy_from_slice(&rgba);
+        }
+    }
+
+    pub fn get_pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x < self.width && y < self.height {
+            let off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+            Some([
+                self.pixels[off],
+                self.pixels[off + 1],
+                self.pixels[off + 2],
+                self.pixels[off + 3],
+            ])
+        } else {
+            None
+        }
+    }
+
+    pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
+        for dy in 0..h {
+            for dx in 0..w {
+                self.set_pixel(x.saturating_add(dx), y.saturating_add(dy), rgba);
+            }
+        }
+    }
+
+    /// Encodes this RGBA image into a standards-compliant RFC 2083 PNG (Paeth filtered).
+    pub fn encode_png(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PNG_SIG);
+
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&self.width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&self.height.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // color type RGBA
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+        push_chunk(&mut out, b"IHDR", &ihdr);
+
+        let stride = (self.width as usize) * 4;
+        let mut raw = Vec::with_capacity((self.height as usize) * (stride + 1));
+        for y in 0..(self.height as usize) {
+            raw.push(4u8); // Paeth filter
+            let row = &self.pixels[y * stride..(y + 1) * stride];
+            let prev = if y > 0 {
+                Some(&self.pixels[(y - 1) * stride..y * stride])
+            } else {
+                None
+            };
+            for i in 0..stride {
+                let a = if i >= 4 { row[i - 4] } else { 0 };
+                let b = prev.map(|p| p[i]).unwrap_or(0);
+                let c = if i >= 4 { prev.map(|p| p[i - 4]).unwrap_or(0) } else { 0 };
+                raw.push(row[i].wrapping_sub(paeth(a, b, c)));
+            }
+        }
+        let zlib = zlib_compress_stored(&raw);
+        push_chunk(&mut out, b"IDAT", &zlib);
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// Decodes an RGBA8 or RGB8 stored-DEFLATE PNG supporting all 5 scanline filters.
+    pub fn decode_png(data: &[u8]) -> Result<ImageRgba, PngError> {
+        if !data.starts_with(&PNG_SIG) {
+            return Err(PngError::InvalidSignature);
+        }
+        let mut pos = 8usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut color_type = 0u8;
+        let mut idat = Vec::new();
+        let mut saw_ihdr = false;
+
+        while pos < data.len() {
+            if pos + 12 > data.len() {
+                return Err(PngError::TruncatedChunk);
+            }
+            let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            let ctype = &data[pos + 4..pos + 8];
+            let body_start = pos + 8;
+            let body_end = body_start + len;
+            if body_end + 4 > data.len() {
+                return Err(PngError::TruncatedChunk);
+            }
+            let crc_read = u32::from_be_bytes([
+                data[body_end],
+                data[body_end + 1],
+                data[body_end + 2],
+                data[body_end + 3],
+            ]);
+            if crc32_ieee(&data[pos + 4..body_end]) != crc_read {
+                return Err(PngError::BadCrc);
+            }
+            let body = &data[body_start..body_end];
+            if ctype == b"IHDR" {
+                if len != 13 {
+                    return Err(PngError::BadDimensions);
+                }
+                width = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                height = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                let depth = body[8];
+                color_type = body[9];
+                if depth != 8 || (color_type != 2 && color_type != 6) || body[12] != 0 {
+                    return Err(PngError::UnsupportedFormat);
+                }
+                saw_ihdr = true;
+            } else if ctype == b"IDAT" {
+                idat.extend_from_slice(body);
+            } else if ctype == b"IEND" {
+                break;
+            }
+            pos = body_end + 4;
+        }
+        if !saw_ihdr || width == 0 || height == 0 {
+            return Err(PngError::BadDimensions);
+        }
+        let bpp = if color_type == 6 { 4usize } else { 3usize };
+        let stride = (width as usize) * bpp;
+        let raw = zlib_decompress_stored(&idat)?;
+        if raw.len() != (height as usize) * (stride + 1) {
+            return Err(PngError::InvalidZlib);
+        }
+        let mut recon = vec![0u8; (height as usize) * stride];
+        for y in 0..(height as usize) {
+            let f = raw[y * (stride + 1)];
+            let src = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+            for i in 0..stride {
+                let a = if i >= bpp { recon[y * stride + i - bpp] } else { 0 };
+                let b = if y > 0 { recon[(y - 1) * stride + i] } else { 0 };
+                let c = if y > 0 && i >= bpp { recon[(y - 1) * stride + i - bpp] } else { 0 };
+                let val = match f {
+                    0 => src[i],
+                    1 => src[i].wrapping_add(a),
+                    2 => src[i].wrapping_add(b),
+                    3 => src[i].wrapping_add((((a as u16) + (b as u16)) / 2) as u8),
+                    4 => src[i].wrapping_add(paeth(a, b, c)),
+                    _ => return Err(PngError::InvalidFilter),
+                };
+                recon[y * stride + i] = val;
+            }
+        }
+        let pixels = if color_type == 6 {
+            recon
+        } else {
+            let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for rgb in recon.chunks_exact(3) {
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            rgba
+        };
+        Ok(ImageRgba { width, height, pixels })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_paeth_encode_decode_roundtrip_and_crc_tamper_detection() {
+        let mut img = ImageRgba::new(16, 12, [10, 20, 30, 255]).unwrap();
+        img.fill_rect(2, 2, 6, 8, [0, 200, 120, 255]);
+        img.set_pixel(15, 11, [255, 64, 64, 200]);
+
+        let bytes = img.encode_png();
+        assert!(bytes.starts_with(&PNG_SIG));
+        let decoded = ImageRgba::decode_png(&bytes).unwrap();
+        assert_eq!(decoded, img);
+        assert_eq!(decoded.get_pixel(3, 3), Some([0, 200, 120, 255]));
+        assert_eq!(decoded.get_pixel(15, 11), Some([255, 64, 64, 200]));
+
+        let mut bad = bytes.clone();
+        bad[20] ^= 0xFF;
+        assert_eq!(ImageRgba::decode_png(&bad), Err(PngError::BadCrc));
+    }
+}
